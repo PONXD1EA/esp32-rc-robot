@@ -73,12 +73,16 @@ const uint8_t FIXED_ADDR[6] = {0xA0, 0x5A, 0x5F, 0x94, 0xF9, 0xD2};
 
 #define USE_FIXED_ADDR //open to lock mac address
 
-ControllerPtr myControllers[BP32_MAX_GAMEPADS];
+ControllerPtr myControllers[BP32_MAX_GAMEPADS] = {nullptr};
 Servo s1;
 
 int leftSpeed = 0, rightSpeed = 0;
-int ang = 0;
 int ang_init = 0 , ang_final = 90; //edit servo position
+int ang = ang_init;
+int lastAng = -1;
+
+void onConnectedController(ControllerPtr ctl);
+void onDisconnectedController(ControllerPtr ctl);
 
 // ==================== Function ====================
 
@@ -89,32 +93,64 @@ bool addrEqual(const uint8_t* a, const uint8_t* b) {
 }
 
 int applyDeadzone(int val, int dz) {
-  if (abs(val) <= dz) return 0;
-  return map(abs(val), dz, MAX_PWM, 0, MAX_PWM) * (val > 0 ? 1 : -1);
+  if (dz >= MAX_PWM || abs(val) <= dz) return 0;
+  int mag = constrain(abs(val), dz, MAX_PWM);
+  return map(mag, dz, MAX_PWM, 0, MAX_PWM) * (val > 0 ? 1 : -1);
+}
+
+// ==================== LEDC Compatibility (Core 2.x & 3.x) ====================
+
+void setupMotorPwm(int pin, int channel) {
+#ifdef ESP_ARDUINO_VERSION_MAJOR
+#if ESP_ARDUINO_VERSION >= ESP_ARDUINO_VERSION_VAL(3, 0, 0)
+  ledcAttachChannel(pin, MOTOR_HZ, MOTOR_BITS, channel);
+#else
+  ledcSetup(channel, MOTOR_HZ, MOTOR_BITS);
+  ledcAttachPin(pin, channel);
+#endif
+#else
+  ledcSetup(channel, MOTOR_HZ, MOTOR_BITS);
+  ledcAttachPin(pin, channel);
+#endif
+}
+
+void writeMotorPwm(int pin, int channel, uint32_t duty) {
+#ifdef ESP_ARDUINO_VERSION_MAJOR
+#if ESP_ARDUINO_VERSION >= ESP_ARDUINO_VERSION_VAL(3, 0, 0)
+  (void)channel;
+  ledcWrite(pin, duty);
+#else
+  (void)pin;
+  ledcWrite(channel, duty);
+#endif
+#else
+  (void)pin;
+  ledcWrite(channel, duty);
+#endif
 }
 
 // ==================== Motor Control ====================
 
-void setMotor(int ch_fwd, int ch_rev, int speed) {
+void setMotor(int pin_fwd, int ch_fwd, int pin_rev, int ch_rev, int speed) {
   int s = applyDeadzone(speed, DEADZONE);
 
   if (s > 0) {
-    ledcWrite(ch_rev, 0);
-    ledcWrite(ch_fwd, s);
+    writeMotorPwm(pin_rev, ch_rev, 0);
+    writeMotorPwm(pin_fwd, ch_fwd, s);
   } else if (s < 0) {
-    ledcWrite(ch_fwd, 0);
-    ledcWrite(ch_rev, -s);
+    writeMotorPwm(pin_fwd, ch_fwd, 0);
+    writeMotorPwm(pin_rev, ch_rev, -s);
   } else {
-    ledcWrite(ch_fwd, MAX_PWM);
-    ledcWrite(ch_rev, MAX_PWM);
+    writeMotorPwm(pin_fwd, ch_fwd, MAX_PWM);
+    writeMotorPwm(pin_rev, ch_rev, MAX_PWM);
   }
 }
 
 void stopAllMotors() {
-  ledcWrite(CH_L_FWD, MAX_PWM);
-  ledcWrite(CH_L_REV, MAX_PWM);
-  ledcWrite(CH_R_FWD, MAX_PWM);
-  ledcWrite(CH_R_REV, MAX_PWM);
+  writeMotorPwm(L_IN1, CH_L_FWD, MAX_PWM);
+  writeMotorPwm(L_IN2, CH_L_REV, MAX_PWM);
+  writeMotorPwm(R_IN3, CH_R_FWD, MAX_PWM);
+  writeMotorPwm(R_IN4, CH_R_REV, MAX_PWM);
 }
 
 // ==================== Gamepad Processing ====================
@@ -124,23 +160,21 @@ void processGamepad(ControllerPtr ctl) {
 
   if (ctl->r1()) {
     ang = ang_init;
-    delay(20);
   } else if (ctl->r2()) {
     ang = ang_final;
-    delay(20);
   }
 
   uint8_t dpad = ctl->dpad();
-  if (dpad & 0x01) {
+  if (dpad & 0x01) { // Up
     leftSpeed = MODIFIED_PWM_FB;
     rightSpeed = MODIFIED_PWM_FB;
-  } else if (dpad & 0x02) {
+  } else if (dpad & 0x02) { // Down
     leftSpeed = -MODIFIED_PWM_FB;
     rightSpeed = -MODIFIED_PWM_FB;
-  } else if (dpad & 0x04){
+  } else if (dpad & 0x04) { // Right
     leftSpeed = MODIFIED_PWM_Turn;
     rightSpeed = -MODIFIED_PWM_Turn;
-  } else if (dpad & 0x08){
+  } else if (dpad & 0x08) { // Left
     leftSpeed = -MODIFIED_PWM_Turn;
     rightSpeed = MODIFIED_PWM_Turn;
   }
@@ -152,15 +186,10 @@ void processGamepad(ControllerPtr ctl) {
 void setup() {
   Serial.begin(115200);
 
-  ledcSetup(CH_L_FWD, MOTOR_HZ, MOTOR_BITS);
-  ledcSetup(CH_L_REV, MOTOR_HZ, MOTOR_BITS);
-  ledcSetup(CH_R_FWD, MOTOR_HZ, MOTOR_BITS);
-  ledcSetup(CH_R_REV, MOTOR_HZ, MOTOR_BITS);
-
-  ledcAttachPin(L_IN1, CH_L_FWD);
-  ledcAttachPin(L_IN2, CH_L_REV);
-  ledcAttachPin(R_IN3, CH_R_FWD);
-  ledcAttachPin(R_IN4, CH_R_REV);
+  setupMotorPwm(L_IN1, CH_L_FWD);
+  setupMotorPwm(L_IN2, CH_L_REV);
+  setupMotorPwm(R_IN3, CH_R_FWD);
+  setupMotorPwm(R_IN4, CH_R_REV);
 
   stopAllMotors();
 
@@ -170,7 +199,11 @@ void setup() {
   s1.setPeriodHertz(50);
   s1.attach(SV1_PIN, 500, 2400);
 
-  s1.write(ang_init);
+  ang_init = constrain(ang_init, 0, 180);
+  ang_final = constrain(ang_final, 0, 180);
+  ang = ang_init;
+  s1.write(ang);
+  lastAng = ang;
 
   BP32.setup(&onConnectedController, &onDisconnectedController);
   BP32.enableVirtualDevice(false);
@@ -191,13 +224,18 @@ void loop() {
   }
 
   if (found) {
-    setMotor(CH_L_FWD, CH_L_REV, leftSpeed);
-    setMotor(CH_R_FWD, CH_R_REV, rightSpeed);
+    setMotor(L_IN1, CH_L_FWD, L_IN2, CH_L_REV, leftSpeed);
+    setMotor(R_IN3, CH_R_FWD, R_IN4, CH_R_REV, rightSpeed);
 
-    s1.write(ang);
+    if (ang != lastAng) {
+      s1.write(ang);
+      lastAng = ang;
+    }
 
     //Serial.printf("L_PWM=%4d R_PWM=%4d\n", applyDeadzone(leftSpeed, DEADZONE), applyDeadzone(rightSpeed, DEADZONE)); //Open to Debug PWM Motor Control
   } else {
+    leftSpeed = 0;
+    rightSpeed = 0;
     stopAllMotors();
   }
 
@@ -215,6 +253,8 @@ void onConnectedController(ControllerPtr ctl) {
 #ifdef USE_FIXED_ADDR
   if (!addrEqual(props.btaddr, FIXED_ADDR)) {
     Serial.println("Rejected: Unauthorized Mac Address");
+    ctl->disconnect();
+    return;
   }
 #endif
 
@@ -225,12 +265,17 @@ void onConnectedController(ControllerPtr ctl) {
       return;
     }
   }
+
+  Serial.println("Controller rejected: No free slot");
+  ctl->disconnect();
 }
 
 void onDisconnectedController(ControllerPtr ctl) {
   for (int i = 0; i < BP32_MAX_GAMEPADS; i++) {
     if (myControllers[i] == ctl) {
       myControllers[i] = nullptr;
+      leftSpeed = 0;
+      rightSpeed = 0;
       Serial.println("Controller disconnected");
       stopAllMotors();
       return;
